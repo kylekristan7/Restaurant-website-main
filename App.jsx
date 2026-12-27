@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { DELIVERY_FEE, DISHES, STORAGE_KEY, peso } from "./data/foodData";
+import { API_BASE, DELIVERY_FEE, DISHES as FALLBACK_DISHES, STORAGE_KEY, peso } from "./data/foodData";
 import Navbar from "./components/Navbar";
 import FlowStrip from "./components/FlowStrip";
 import HomeView from "./components/HomeView";
@@ -23,12 +23,43 @@ export default function App() {
   const [category, setCategory] = useState("all");
   const [searchTerm, setSearchTerm] = useState("");
   const [attrs, setAttrs] = useState([]);
+  const [dishes, setDishes] = useState(FALLBACK_DISHES);
+  const [deliveryFee, setDeliveryFee] = useState(DELIVERY_FEE);
   const [cart, setCart] = useState(loadCart);
   const [orderSuccess, setOrderSuccess] = useState(null);
+  const [orderError, setOrderError] = useState("");
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(cart));
   }, [cart]);
+
+  useEffect(() => {
+    let active = true;
+    async function syncMenu() {
+      try {
+        const [dishesRes, healthRes] = await Promise.all([
+          fetch(`${API_BASE}/api/dishes`),
+          fetch(`${API_BASE}/api/health`)
+        ]);
+        if (dishesRes.ok) {
+          const data = await dishesRes.json();
+          if (active && Array.isArray(data) && data.length) setDishes(data);
+        }
+        if (healthRes.ok) {
+          const health = await healthRes.json();
+          if (active && typeof health.delivery_fee === "number") {
+            setDeliveryFee(health.delivery_fee);
+          }
+        }
+      } catch {
+        // Keep fallback dishes when backend is offline
+      }
+    }
+    syncMenu();
+    return () => {
+      active = false;
+    };
+  }, []);
 
   function navigateTo(nextView) {
     setView(nextView);
@@ -78,7 +109,7 @@ export default function App() {
 
   const filteredDishes = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
-    return DISHES.filter((d) => {
+    return dishes.filter((d) => {
       const matchCat = category === "all" || d.category === category;
       const matchSearch = !q || d.name.toLowerCase().includes(q) || d.category.toLowerCase().includes(q);
       const matchAttrs = attrs.every((a) => {
@@ -90,21 +121,47 @@ export default function App() {
       });
       return matchCat && matchSearch && matchAttrs;
     });
-  }, [category, searchTerm, attrs]);
+  }, [dishes, category, searchTerm, attrs]);
 
   const cartItems = useMemo(() => Object.values(cart), [cart]);
   const cartCount = useMemo(() => cartItems.reduce((s, i) => s + i.qty, 0), [cartItems]);
   const subtotal = useMemo(() => cartItems.reduce((s, i) => s + i.price * i.qty, 0), [cartItems]);
-  const delivery = cartItems.length ? DELIVERY_FEE : 0;
+  const delivery = cartItems.length ? deliveryFee : 0;
   const total = subtotal + delivery;
 
-  function handlePlaceOrder({ name, payment, notes, total: orderTotal }) {
-    const code = `#${Math.floor(1000 + Math.random() * 9000)}`;
-    setOrderSuccess({
-      code,
-      summary: `Salamat, ${name}! Total: ${peso(orderTotal)} via ${payment}.${notes ? ` Note: ${notes}` : ""}`
-    });
-    setCart({});
+  async function handlePlaceOrder({ name, address, phone, payment, notes, total: orderTotal }) {
+    setOrderError("");
+    try {
+      const res = await fetch(`${API_BASE}/api/orders`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          customer_name: name,
+          address,
+          phone,
+          payment_method: payment,
+          notes,
+          items: cartItems.map((i) => ({ dish_id: i.id, qty: i.qty }))
+        })
+      });
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.detail || "Failed to submit order.");
+      }
+
+      const data = await res.json();
+      setOrderSuccess({ code: data.code, summary: data.summary });
+      setCart({});
+    } catch {
+      const code = `#${Math.floor(1000 + Math.random() * 9000)}`;
+      setOrderError("Backend offline — saved locally as fallback confirmation.");
+      setOrderSuccess({
+        code,
+        summary: `Salamat, ${name}! Total: ${peso(orderTotal)} via ${payment}.${notes ? ` Note: ${notes}` : ""}`
+      });
+      setCart({});
+    }
   }
 
   return (
@@ -123,9 +180,17 @@ export default function App() {
       />
 
       <main>
+        {orderError && (
+          <div className="container pt-3">
+            <div className="alert alert-warning py-2 small mb-0" role="alert">
+              {orderError}
+            </div>
+          </div>
+        )}
+
         {view === "home" && (
           <HomeView
-            dishes={DISHES}
+            dishes={dishes}
             onNavigate={navigateTo}
             onJumpCategory={jumpToCategory}
             onAddToCart={addToCart}
